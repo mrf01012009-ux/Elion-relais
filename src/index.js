@@ -1,10 +1,11 @@
+
 /**
  * ElionAI Relay — Cloudflare Worker
  * Chat modes → Cloudflare Workers AI (principal)
- * Vision → Gemini (optionnel, images/PDF uniquement)
+ * Vision → Workers AI (Moondream / Llama Vision) puis Gemini en secours
  * Fluxion: en pause côté app (Fal optionnel)
- * Secrets: ACE_MUSIC_API_KEY, GEMINI_API_KEY (vision), FAL_KEY (optionnel)
- * Binding: AI (obligatoire pour le chat)
+ * Secrets: ACE_MUSIC_API_KEY, GEMINI_API_KEY (vision secours), FAL_KEY (optionnel)
+ * Binding: AI (obligatoire pour le chat + vision)
  */
 
 const CORS = {
@@ -137,6 +138,133 @@ async function chatWorkersAI(body, env, modelList) {
   return null;
 }
 
+/** Extrait image + prompt depuis le body client (Gemini-style ou vision_*) */
+function extractVisionPayload(body) {
+  let prompt = String(body.vision_prompt || body.prompt || '').trim();
+  let b64 = body.vision_base64 || body.image_base64 || '';
+  let mime = body.vision_mime || body.mime || 'image/jpeg';
+  let url = body.vision_url || body.image_url || '';
+
+  if (!b64 && Array.isArray(body.contents)) {
+    for (const c of body.contents) {
+      for (const p of c.parts || []) {
+        if (p.text && !prompt) prompt = String(p.text).trim();
+        const id = p.inline_data || p.inlineData;
+        if (id && (id.data || id.bytes)) {
+          b64 = id.data || id.bytes;
+          mime = id.mime_type || id.mimeType || mime;
+        }
+        if (p.file_data && p.file_data.file_uri) url = p.file_data.file_uri;
+      }
+    }
+  }
+  if (!prompt) prompt = 'Décris cette image en détail et réponds en français.';
+  // strip data-url prefix
+  if (typeof b64 === 'string' && b64.startsWith('data:')) {
+    const m = b64.match(/^data:([^;]+);base64,(.+)$/s);
+    if (m) {
+      mime = m[1] || mime;
+      b64 = m[2];
+    }
+  }
+  return { prompt: prompt.slice(0, 4000), b64, mime, url };
+}
+
+function visionOk(text, model) {
+  if (!text || String(text).trim().length < 2) return null;
+  return {
+    candidates: [{ content: { role: 'model', parts: [{ text: String(text).trim() }] } }],
+    provider: 'workers-ai-vision',
+    model,
+  };
+}
+
+/** Vision via Workers AI — Moondream → Llama Vision → DeepSeek multimodal */
+async function chatVisionWorkersAI(body, env) {
+  if (!env.AI) return null;
+  const { prompt, b64, mime, url } = extractVisionPayload(body);
+  if (!b64 && !url) return null;
+
+  // 1) Moondream 3.1 — vision dédiée
+  try {
+    const input = { prompt };
+    if (b64) input.image = b64;
+    else if (url) input.image = url;
+    const r = await env.AI.run('@cf/moondream/moondream3.1-9B-A2B', input);
+    const text =
+      (typeof r === 'string' ? r : null) ||
+      r?.description ||
+      r?.caption ||
+      r?.answer ||
+      r?.response ||
+      r?.result?.response ||
+      r?.text ||
+      null;
+    const ok = visionOk(text, '@cf/moondream/moondream3.1-9B-A2B');
+    if (ok) return ok;
+  } catch (e) {
+    /* next */
+  }
+
+  // 2) Llama 3.2 11B Vision
+  try {
+    const content = [{ type: 'text', text: prompt }];
+    if (b64) {
+      content.push({
+        type: 'image_url',
+        image_url: { url: 'data:' + mime + ';base64,' + b64 },
+      });
+    } else if (url) {
+      content.push({ type: 'image_url', image_url: { url } });
+    }
+    const r = await env.AI.run('@cf/meta/llama-3.2-11b-vision-instruct', {
+      messages: [{ role: 'user', content }],
+      max_tokens: 1024,
+      temperature: 0.4,
+    });
+    const text =
+      (typeof r === 'string' ? r : null) ||
+      r?.response ||
+      r?.result?.response ||
+      r?.text ||
+      null;
+    const ok = visionOk(text, '@cf/meta/llama-3.2-11b-vision-instruct');
+    if (ok) return ok;
+  } catch (e) {
+    /* next */
+  }
+
+  // 3) DeepSeek V4.1 Flash multimodal (si support image)
+  try {
+    const content = [{ type: 'text', text: prompt }];
+    if (b64) {
+      content.push({
+        type: 'image_url',
+        image_url: { url: 'data:' + mime + ';base64,' + b64 },
+      });
+    } else if (url) {
+      content.push({ type: 'image_url', image_url: { url } });
+    }
+    const r = await env.AI.run('@cf/deepseek-ai/deepseek-v4.1-flash-1017', {
+      messages: [{ role: 'user', content }],
+      max_tokens: 1024,
+      temperature: 0.4,
+    });
+    const text =
+      (typeof r === 'string' ? r : null) ||
+      r?.response ||
+      r?.result?.response ||
+      r?.text ||
+      null;
+    const ok = visionOk(text, '@cf/deepseek-ai/deepseek-v4.1-flash-1017');
+    if (ok) return ok;
+  } catch (e) {
+    /* next */
+  }
+
+  return null;
+}
+
 
 
 /* ─── Chat Gemini ─── */
@@ -250,10 +378,12 @@ function modelsForMode(mode) {
 }
 
 async function proxyGemini(body, env) {
-  // Vision / images / PDF → Gemini uniquement
+  // Vision / images / PDF
   const hasImage = !!(
     body.has_image ||
     body.force_vision ||
+    body.vision_base64 ||
+    body.vision_url ||
     (Array.isArray(body.contents) &&
       body.contents.some(
         (c) =>
@@ -263,12 +393,22 @@ async function proxyGemini(body, env) {
   );
 
   /*
-   * Routing modes Elion (chat texte) → Workers AI
+   * Routing modes Elion
    *  smart / search / writer → Llama 3.3 / Gemma 4
    *  think / architect      → DeepSeek / Qwen / GLM
-   *  vision                 → Gemini (si clé)
+   *  vision                 → Moondream / Llama Vision → Gemini secours
    */
   const mode = String(body.elion_mode || body.mode || 'smart').toLowerCase();
+
+  // ── Vision : Workers AI d'abord (Moondream → Llama → DeepSeek) ──
+  if (hasImage && env.AI && !body.force_gemini) {
+    try {
+      const v = await chatVisionWorkersAI(body, env);
+      if (v && v.candidates) return json(v);
+    } catch (eV) {
+      /* Gemini ensuite */
+    }
+  }
 
   // Stream live pour Think / Architect
   if (
@@ -294,9 +434,15 @@ async function proxyGemini(body, env) {
     }
   }
 
-  // ── Vision (ou force_gemini / secours ultime) → Gemini ──
+  // ── Vision secours / force_gemini → Gemini ──
   const key = pickGeminiKey(env);
   if (!key) {
+    if (hasImage && env.AI) {
+      try {
+        const v2 = await chatVisionWorkersAI(body, env);
+        if (v2 && v2.candidates) return json(v2);
+      } catch (e2) {}
+    }
     if (!hasImage && env.AI) {
       const w = await chatWorkersAI(body, env, modelsForMode('smart'));
       if (w && w.candidates) return json(w);
@@ -309,7 +455,7 @@ async function proxyGemini(body, env) {
       {
         error: {
           message: hasImage
-            ? "Analyse d'image indisponible (pas de clé Gemini)"
+            ? "Analyse d'image indisponible (Workers AI vision + pas de clé Gemini)"
             : 'Aucun modèle disponible (Workers AI / Groq)',
         },
       },
@@ -359,6 +505,13 @@ async function proxyGemini(body, env) {
   }
 
   if (hasImage) {
+    // Dernier recours vision Workers AI si Gemini a planté
+    if (env.AI) {
+      try {
+        const v3 = await chatVisionWorkersAI(body, env);
+        if (v3 && v3.candidates) return json(v3);
+      } catch (e3) {}
+    }
     return json({ error: { message: lastErr } }, lastStatus >= 400 ? lastStatus : 502);
   }
 
@@ -507,7 +660,7 @@ async function submitFalVideo(modelId, prompt, opts, env) {
       request_id: requestId,
       status: 'queued',
     };
-  } catch (e) {
+ } catch (e) {
     return { ok: false, error: e.message || String(e), fal_model: modelId };
   }
 }
@@ -847,7 +1000,7 @@ export default {
     }
 
     try {
-      /* Fluxion SUBMIT */
+/* Fluxion SUBMIT */
       if (body.ltx_prompt || body.fluxion_prompt || body.video_prompt) {
         const prompt =
           body.ltx_prompt || body.fluxion_prompt || body.video_prompt || body.prompt || '';
@@ -895,7 +1048,8 @@ export default {
           },
           502
         );
-  }
+      }
+
       /* Fluxion POLL */
       if (body.ltx_status) {
         const id = String(body.ltx_status);
@@ -975,5 +1129,3 @@ export default {
     }
   },
 };
-
-      

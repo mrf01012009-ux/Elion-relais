@@ -1,10 +1,9 @@
-
 /**
  * ElionAI Relay — Cloudflare Worker
  * Chat modes → Cloudflare Workers AI (principal)
- * Vision → Workers AI (Moondream / Llama Vision) puis Gemini en secours
- * Fluxion: en pause côté app (Fal optionnel)
- * Secrets: ACE_MUSIC_API_KEY, GEMINI_API_KEY (vision secours), FAL_KEY (optionnel)
+ * Vision → Workers AI (Llama Vision / LLaVA / Moondream) puis Gemini en secours
+ * Fluxion: Fal (Seedance / Wan) puis Workers AI vidéo
+ * Secrets: ACE_MUSIC_API_KEY, GEMINI_API_KEY (vision secours), FAL_KEY (optionnel), GROQ_API_KEY (optionnel)
  * Binding: AI (obligatoire pour le chat + vision)
  */
 
@@ -179,87 +178,84 @@ function visionOk(text, model) {
   };
 }
 
-/** Vision via Workers AI — Moondream → Llama Vision → DeepSeek multimodal */
+function b64ToBytes(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+/**
+ * Vision via Workers AI — Llama 3.2 Vision → LLaVA → Moondream.
+ * Les erreurs de chaque modèle sont gardées dans body.__visionErrors
+ * (affichées dans le message d'erreur final pour pouvoir diagnostiquer).
+ */
 async function chatVisionWorkersAI(body, env) {
-  if (!env.AI) return null;
+  body.__visionErrors = [];
+  const errs = body.__visionErrors;
+  if (!env.AI) {
+    errs.push("binding AI absent (Settings > Bindings > Workers AI, nom 'AI')");
+    return null;
+  }
   const { prompt, b64, mime, url } = extractVisionPayload(body);
-  if (!b64 && !url) return null;
-
-  // 1) Moondream 3.1 — vision dédiée
-  try {
-    const input = { prompt };
-    if (b64) input.image = b64;
-    else if (url) input.image = url;
-    const r = await env.AI.run('@cf/moondream/moondream3.1-9B-A2B', input);
-    const text =
-      (typeof r === 'string' ? r : null) ||
-      r?.description ||
-      r?.caption ||
-      r?.answer ||
-      r?.response ||
-      r?.result?.response ||
-      r?.text ||
-      null;
-    const ok = visionOk(text, '@cf/moondream/moondream3.1-9B-A2B');
-    if (ok) return ok;
-  } catch (e) {
-    /* next */
+  if (!b64 && !url) {
+    errs.push('aucune image reçue par le Worker');
+    return null;
   }
+  const dataUrl = b64 ? 'data:' + mime + ';base64,' + b64 : url;
+  const pick = (r) =>
+    (typeof r === 'string' ? r : null) ||
+    r?.response ||
+    r?.description ||
+    r?.result?.response ||
+    r?.caption ||
+    r?.answer ||
+    r?.text ||
+    null;
 
-  // 2) Llama 3.2 11B Vision
+  // 1) Llama 3.2 11B Vision — format officiel : l'image est un champ à la racine
+  //    (nécessite d'avoir accepté la licence Meta une fois, voir la doc Cloudflare)
   try {
-    const content = [{ type: 'text', text: prompt }];
-    if (b64) {
-      content.push({
-        type: 'image_url',
-        image_url: { url: 'data:' + mime + ';base64,' + b64 },
-      });
-    } else if (url) {
-      content.push({ type: 'image_url', image_url: { url } });
-    }
     const r = await env.AI.run('@cf/meta/llama-3.2-11b-vision-instruct', {
-      messages: [{ role: 'user', content }],
+      messages: [
+        { role: 'system', content: 'Tu es ElionAI. Réponds en français.' },
+        { role: 'user', content: prompt },
+      ],
+      image: dataUrl,
       max_tokens: 1024,
       temperature: 0.4,
     });
-    const text =
-      (typeof r === 'string' ? r : null) ||
-      r?.response ||
-      r?.result?.response ||
-      r?.text ||
-      null;
-    const ok = visionOk(text, '@cf/meta/llama-3.2-11b-vision-instruct');
+    const ok = visionOk(pick(r), '@cf/meta/llama-3.2-11b-vision-instruct');
     if (ok) return ok;
+    errs.push('llama-vision: réponse vide');
   } catch (e) {
-    /* next */
+    errs.push('llama-vision: ' + String((e && e.message) || e).slice(0, 160));
   }
 
-  // 3) DeepSeek V4.1 Flash multimodal (si support image)
-  try {
-    const content = [{ type: 'text', text: prompt }];
-    if (b64) {
-      content.push({
-        type: 'image_url',
-        image_url: { url: 'data:' + mime + ';base64,' + b64 },
+  // 2) LLaVA 1.5 — image = tableau d'octets
+  if (b64) {
+    try {
+      const r = await env.AI.run('@cf/llava-hf/llava-1.5-7b-hf', {
+        image: Array.from(b64ToBytes(b64)),
+        prompt,
+        max_tokens: 512,
       });
-    } else if (url) {
-      content.push({ type: 'image_url', image_url: { url } });
+      const ok = visionOk(pick(r), '@cf/llava-hf/llava-1.5-7b-hf');
+      if (ok) return ok;
+      errs.push('llava: réponse vide');
+    } catch (e) {
+      errs.push('llava: ' + String((e && e.message) || e).slice(0, 160));
     }
-    const r = await env.AI.run('@cf/deepseek-ai/deepseek-v4.1-flash-1017', {
-      messages: [{ role: 'user', content }],
-      max_tokens: 1024,
-      temperature: 0.4,
-    });
-    const text =
-      (typeof r === 'string' ? r : null) ||
-      r?.response ||
-      r?.result?.response ||
-      r?.text ||
-      null;
-    const ok = visionOk(text, '@cf/deepseek-ai/deepseek-v4.1-flash-1017');
+  }
+
+  // 3) Moondream (essai d'origine)
+  try {
+    const r = await env.AI.run('@cf/moondream/moondream3.1-9B-A2B', { prompt, image: b64 || url });
+    const ok = visionOk(pick(r), '@cf/moondream/moondream3.1-9B-A2B');
     if (ok) return ok;
+    errs.push('moondream: réponse vide');
   } catch (e) {
-    /* next */
+    errs.push('moondream: ' + String((e && e.message) || e).slice(0, 160));
   }
 
   return null;
@@ -267,7 +263,7 @@ async function chatVisionWorkersAI(body, env) {
 
 
 
-/* ─── Chat Gemini ─── */
+/* ─── Chat Groq (secours) ─── */
 
 async function chatGroq(body, env) {
   if (!env.GROQ_API_KEY) return null;
@@ -396,12 +392,14 @@ async function proxyGemini(body, env) {
    * Routing modes Elion
    *  smart / search / writer → Llama 3.3 / Gemma 4
    *  think / architect      → DeepSeek / Qwen / GLM
-   *  vision                 → Moondream / Llama Vision → Gemini secours
+   *  vision                 → Llama Vision / LLaVA / Moondream → Gemini secours
    */
   const mode = String(body.elion_mode || body.mode || 'smart').toLowerCase();
 
-  // ── Vision : Workers AI d'abord (Moondream → Llama → DeepSeek) ──
+  // ── Vision : Workers AI d'abord (une seule tentative par requête) ──
+  let visionTried = false;
   if (hasImage && env.AI && !body.force_gemini) {
+    visionTried = true;
     try {
       const v = await chatVisionWorkersAI(body, env);
       if (v && v.candidates) return json(v);
@@ -409,6 +407,7 @@ async function proxyGemini(body, env) {
       /* Gemini ensuite */
     }
   }
+  const visionDetail = () => (body.__visionErrors || []).join(' | ') || 'non essayé';
 
   // Stream live pour Think / Architect
   if (
@@ -437,7 +436,8 @@ async function proxyGemini(body, env) {
   // ── Vision secours / force_gemini → Gemini ──
   const key = pickGeminiKey(env);
   if (!key) {
-    if (hasImage && env.AI) {
+    if (hasImage && env.AI && !visionTried) {
+      visionTried = true;
       try {
         const v2 = await chatVisionWorkersAI(body, env);
         if (v2 && v2.candidates) return json(v2);
@@ -455,7 +455,7 @@ async function proxyGemini(body, env) {
       {
         error: {
           message: hasImage
-            ? "Analyse d'image indisponible (Workers AI vision + pas de clé Gemini)"
+            ? "Analyse d'image indisponible. Workers AI : " + visionDetail()
             : 'Aucun modèle disponible (Workers AI / Groq)',
         },
       },
@@ -505,14 +505,22 @@ async function proxyGemini(body, env) {
   }
 
   if (hasImage) {
-    // Dernier recours vision Workers AI si Gemini a planté
-    if (env.AI) {
+    // Dernier recours vision Workers AI si Gemini a planté (si pas déjà essayé)
+    if (env.AI && !visionTried) {
+      visionTried = true;
       try {
         const v3 = await chatVisionWorkersAI(body, env);
         if (v3 && v3.candidates) return json(v3);
       } catch (e3) {}
     }
-    return json({ error: { message: lastErr } }, lastStatus >= 400 ? lastStatus : 502);
+    return json(
+      {
+        error: {
+          message: 'Vision Workers AI : ' + visionDetail() + ' — Gemini : ' + lastErr,
+        },
+      },
+      lastStatus >= 400 ? lastStatus : 502
+    );
   }
 
   if (env.AI) {
@@ -640,7 +648,7 @@ async function submitFalVideo(modelId, prompt, opts, env) {
         Authorization: `Key ${key}`,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify(body),
+      body: : JSON.stringify(body),
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
@@ -660,7 +668,7 @@ async function submitFalVideo(modelId, prompt, opts, env) {
       request_id: requestId,
       status: 'queued',
     };
- } catch (e) {
+  } catch (e) {
     return { ok: false, error: e.message || String(e), fal_model: modelId };
   }
 }
@@ -912,15 +920,12 @@ export default {
     const url = new URL(request.url);
 
     if (request.method === 'GET') {
-      const url = new URL(request.url);
-      // GET /?ping=gemini → teste vraiment la clé (sans l'exposer)
+      // GET /?ping=gemini → teste la clé sans l'exposer (aucun morceau de la clé n'est renvoyé)
       if (url.searchParams.get('ping') === 'gemini') {
         const key = pickGeminiKey(env);
         if (!key) {
           return json({ ok: false, ping: 'gemini', error: 'GEMINI_API_KEY absente' }, 500);
         }
-        const keyLen = key.length;
-        const keyPrefix = key.slice(0, 6);
         const modelsTry = ['gemini-flash-latest', 'gemini-2.5-flash', 'gemini-3.8-flash'];
         let lastErr = '';
         for (const model of modelsTry) {
@@ -940,14 +945,7 @@ export default {
             );
             const data = await r.json().catch(() => ({}));
             if (r.ok) {
-              return json({
-                ok: true,
-                ping: 'gemini',
-                model,
-                key_len: keyLen,
-                key_prefix: keyPrefix,
-                status: r.status,
-              });
+              return json({ ok: true, ping: 'gemini', model, status: r.status });
             }
             lastErr = data?.error?.message || data?.message || ('HTTP ' + r.status);
             if (/API key not valid/i.test(String(lastErr))) {
@@ -955,22 +953,14 @@ export default {
                 ok: false,
                 ping: 'gemini',
                 error: lastErr,
-                key_len: keyLen,
-                key_prefix: keyPrefix,
-                hint: 'La clé dans Cloudflare est différente ou invalide (même si elle marche dans le navigateur). Recolle-la + Deploy.',
+                hint: 'La clé dans Cloudflare est invalide. Recolle-la dans les secrets + Deploy.',
               }, 502);
             }
           } catch (e) {
             lastErr = e.message || String(e);
           }
         }
-        return json({
-          ok: false,
-          ping: 'gemini',
-          error: lastErr,
-          key_len: keyLen,
-          key_prefix: keyPrefix,
-        }, 502);
+        return json({ ok: false, ping: 'gemini', error: lastErr }, 502);
       }
 
       return json({
@@ -1000,7 +990,7 @@ export default {
     }
 
     try {
-/* Fluxion SUBMIT */
+      /* Fluxion SUBMIT */
       if (body.ltx_prompt || body.fluxion_prompt || body.video_prompt) {
         const prompt =
           body.ltx_prompt || body.fluxion_prompt || body.video_prompt || body.prompt || '';
